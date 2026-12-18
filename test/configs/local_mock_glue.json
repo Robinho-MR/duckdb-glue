@@ -1,0 +1,39 @@
+{
+  "description": "The in-memory Glue and S3 mock of scripts/glue_mock_server.py on port 5556 (python3 scripts/glue_mock_server.py --port 5556). Needs no network or containers. DEFAULT_S3_LOCATION is 's3:' and TEST_DIR is absolute, so '{DEFAULT_S3_LOCATION}/{TEST_DIR}' is s3://<first directory of TEST_DIR>/<rest>: one bucket per test root, no '//' in the keys.",
+  "on_init": "CREATE SECRET (TYPE S3, KEY_ID 'mock_key', SECRET 'mock_secret', REGION 'us-east-1', ENDPOINT '127.0.0.1:5556', USE_SSL false, URL_STYLE 'path'); SET threads=8;",
+  "statically_loaded_extensions": [
+    "core_functions",
+    "parquet",
+    "json",
+    "avro",
+    "httpfs",
+    "glue"
+  ],
+  "test_env": [
+    {
+      "env_name": "GLUE_TEST_CONFIG",
+      "env_value": "local_mock"
+    },
+    {
+      "env_name": "GLUE_CATALOG_ID",
+      "env_value": "123456789012"
+    },
+    {
+      "env_name": "GLUE_ENDPOINT",
+      "env_value": "http://127.0.0.1:5556"
+    },
+    {
+      "env_name": "DEFAULT_S3_LOCATION",
+      "env_value": "s3:"
+    }
+  ],
+  "skip_tests": [
+    {
+      "reason": "glue_repair_table is not implemented (as in local_glue.json)",
+      "paths": [
+        "test/sql/hive/ddl/alter_partition/glue_repair_table.test"
+      ]
+    }
+  ],
+  "skip_error_messages": []
+}
