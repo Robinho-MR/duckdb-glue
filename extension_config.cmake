@@ -6,17 +6,24 @@ duckdb_extension_load(glue
     LOAD_TESTS
 )
 
-# Avro backed Hive tables (AvroSerDe) are read with read_avro from the avro extension, which the glue extension loads
-# when Glue reports such a table. Pinned to the hash the duckdb submodule pins in
-# .github/config/extensions/avro.cmake, so it is known to build against this duckdb commit.
-# dbgen / dsdgen for the TPC-H and TPC-DS benchmarks under benchmark/tpch and benchmark/tpcds
-duckdb_extension_load(tpch)
-duckdb_extension_load(tpcds)
-
-if (NOT MINGW)
+# Hive tables are read with read_parquet / read_csv / read_json, and Avro backed Hive tables (AvroSerDe) with
+# read_avro of the avro extension, which the glue extension loads when it reads such a table
+duckdb_extension_load(parquet)
+duckdb_extension_load(json)
+if (NOT EMSCRIPTEN AND NOT MINGW)
     duckdb_extension_load(avro
         GIT_URL https://github.com/duckdb/duckdb-avro
-        GIT_TAG 36a4d8ac56647e0810529a3c725162b0976ee73f
+        # the first avro on the V2 C++ API
+        GIT_TAG 4d95356ce9433a14165156dbc6f59dcc91bd4889
         SUBMODULES "third_party/avro-c"
+        APPLY_PATCHES
     )
+endif()
+
+if (NOT EMSCRIPTEN)
+    # the S3 secret type and the S3 file system
+    include("${EXTENSION_CONFIG_BASE_DIR}/httpfs.cmake")
+    # dbgen / dsdgen for the TPC-H and TPC-DS benchmarks under benchmark/tpch and benchmark/tpcds
+    duckdb_extension_load(tpch)
+    duckdb_extension_load(tpcds)
 endif()

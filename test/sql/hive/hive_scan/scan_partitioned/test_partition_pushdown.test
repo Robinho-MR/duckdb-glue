@@ -56,6 +56,10 @@ CREATE MACRO listed_dirs() AS TABLE
 statement ok
 CALL enable_logging('HTTP', storage := 'memory');
 
+# the listed prefix is a query parameter of the request, which the log redacts by default
+statement ok
+SET redact_http_logs=false;
+
 #---------------------------------------------------------------------------
 # a filter on the first partition key lists the two matching partitions
 #---------------------------------------------------------------------------
@@ -223,7 +227,8 @@ statement ok
 RESET hive_partition_listing_threshold;
 
 #---------------------------------------------------------------------------
-# planning does not list anything: EXPLAIN makes no S3 list call
+# planning lists only the partitions the filter keeps: once the filter narrowed down the partitions, the reader
+# lists their files to prune them by their partition values
 #---------------------------------------------------------------------------
 statement ok
 CALL truncate_duckdb_logs();
@@ -232,9 +237,10 @@ statement ok
 EXPLAIN SELECT id FROM my_datalake.default.pp_orders WHERE dt = '2016-05-15';
 
 query I
-SELECT count(*) FROM listed_dirs();
+SELECT dir FROM listed_dirs() ORDER BY dir;
 ----
-0
+default/pp_orders/dt=2016-05-15/country=IN/
+default/pp_orders/dt=2016-05-15/country=US/
 
 #---------------------------------------------------------------------------
 # hive_scan() prunes the same way, without the catalog
