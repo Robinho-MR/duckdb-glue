@@ -187,6 +187,19 @@ std::map<std::string, std::string> ParseHivePartitions(const std::string &path) 
 	return result;
 }
 
+bool ParseHivePartitionDirectory(const std::string &directory,
+                                 std::vector<std::pair<std::string, std::string>> &partition) {
+	partition.clear();
+	for (auto &component : Split(directory, '/')) {
+		auto equals = component.find('=');
+		if (equals == std::string::npos || equals == 0) {
+			return false;
+		}
+		partition.emplace_back(UrlDecode(component.substr(0, equals)), UrlDecode(component.substr(equals + 1)));
+	}
+	return !partition.empty();
+}
+
 std::string HiveDefaultPartitionLocation(const std::string &root, const std::vector<std::string> &keys,
                                          const std::vector<std::string> &values) {
 	auto location = RTrimSlash(root);

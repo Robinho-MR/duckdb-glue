@@ -147,7 +147,7 @@ std::string ParseLocation(const std::string &function_name, const GlueTableTarge
 		throw BinderException(function_name + ": the location must not be empty");
 	}
 	auto lower = Lower(result);
-	if (!StartsWith(lower, "s3://") && !StartsWith(lower, "s3a://") && !target.client->AllowsLocalLocations()) {
+	if (!StartsWith(lower, "s3://") && !StartsWith(lower, "s3a://")) {
 		throw BinderException(function_name + ": the location must be an S3 location (s3://...), got '" + result + "'");
 	}
 	return result;
@@ -549,6 +549,102 @@ void AlterTableBind(TableFunction::BindInput &input) {
 	FinishAlterBind(input, std::move(data));
 }
 
+//===--------------------------------------------------------------------===//
+// glue_repair_table: registers the partitions found below the table location
+// (<key>=<value>/... directories with files) that Glue does not have yet, as
+// MSCK REPAIR TABLE does. It never removes partitions.
+//===--------------------------------------------------------------------===//
+struct RepairData {
+	GlueTableTarget target;
+	std::vector<LogicalType> types;
+};
+
+//! The partitions of the files below `root`, by their values in partition key
+//! order
+std::map<std::vector<std::string>, std::string> FindPartitionDirectories(Context &context, const std::string &root,
+                                                                         const std::vector<GlueColumn> &keys) {
+	std::map<std::vector<std::string>, std::string> result;
+	auto prefix = root + "/";
+	for (auto &file : GlobFiles(context, root + "/**")) {
+		if (!StartsWith(file, prefix)) {
+			continue;
+		}
+		auto relative = file.substr(prefix.size());
+		auto slash = relative.find_last_of('/');
+		if (slash == std::string::npos) {
+			continue;
+		}
+		auto directory = relative.substr(0, slash);
+		bool hidden = false;
+		for (auto &component : Split(relative, '/')) {
+			hidden = hidden || IsHiddenHiveName(component);
+		}
+		std::vector<std::pair<std::string, std::string>> partition;
+		if (hidden || !ParseHivePartitionDirectory(directory, partition) || partition.size() != keys.size()) {
+			continue;
+		}
+		std::vector<std::string> values;
+		for (idx_t k = 0; k < keys.size(); k++) {
+			if (!CIEquals(partition[k].first, keys[k].name)) {
+				break;
+			}
+			values.push_back(partition[k].second);
+		}
+		if (values.size() == keys.size()) {
+			result.emplace(std::move(values), prefix + directory);
+		}
+	}
+	return result;
+}
+
+void RepairBind(TableFunction::BindInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	RepairData data;
+	data.target = ResolveHiveTable(context, "glue_repair_table", ArgumentText(input, 0, "glue_repair_table"));
+	if (RTrimSlash(data.target.table.location).empty()) {
+		throw InvalidInputException("Table '" + data.target.table.QualifiedName() + "' has no location in Glue");
+	}
+	input.RegisterDatabaseAccess(data.target.catalog_name, DatabaseAccess::ALTER_CATALOG);
+	for (auto &key : data.target.table.partition_keys) {
+		data.types.push_back(factory.ParseType(GlueTypeToDuckDB(key.type)));
+		input.AddResultColumn(key.name, data.types.back());
+	}
+	input.SetBindData<RepairData>(std::move(data));
+}
+
+void RepairExec(TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<AlterState>();
+	auto &data = input.GetBindData<RepairData>();
+	auto chunk = input.GetOutputChunk();
+	std::vector<GluePartitionInfo> added;
+	if (!state.done) {
+		state.done = true;
+		auto &context = input.GetContext();
+		auto &table = data.target.table;
+		auto &client = *data.target.client;
+		auto found = FindPartitionDirectories(context, RTrimSlash(table.location), table.partition_keys);
+		for (auto &partition : client.GetPartitions(context, table.database_name, table.name)) {
+			found.erase(partition.values);
+		}
+		for (auto &entry : found) {
+			added.push_back(GluePartitionInfo {entry.first, entry.second, ""});
+		}
+		client.BatchCreatePartitions(context, table.database_name, table.name, added);
+	}
+	auto &factory = input.GetContext().GetFactory();
+	for (idx_t c = 0; c < chunk.GetVectorCount(); c++) {
+		auto vector = chunk.GetVector(c);
+		vector.SetSize(added.size());
+		for (idx_t r = 0; r < added.size(); r++) {
+			auto &value = added[r].values[c];
+			vector.SetValue(r, value == HIVE_DEFAULT_PARTITION
+			                       ? Value::CreateNull(factory, data.types[c])
+			                       : Value::Create(factory, varchar_t(value)).Cast(factory, data.types[c]));
+		}
+	}
+}
+
 void UnreachableBind(TableFunction::BindInput &) {
 	throw InternalException("The function is replaced by a query before it is bound");
 }
@@ -587,6 +683,16 @@ void RegisterAlter(Extension &extension, Factory &factory, const std::string &na
 	extension.Register(function);
 }
 
+void RegisterRepair(Extension &extension, Factory &factory) {
+	auto function = TableFunction::Create(factory);
+	function.SetName("glue_repair_table");
+	function.WithSignature([&](FunctionSignature &signature) { signature.AddParameter(factory.ParseType("VARCHAR")); });
+	function.SetBindCallback(RepairBind);
+	function.SetInitGlobalCallback(AlterInit);
+	function.SetExecCallback(RepairExec);
+	extension.Register(function);
+}
+
 } // namespace
 
 void RegisterFunctions(Extension &extension, Factory &factory) {
@@ -601,6 +707,7 @@ void RegisterFunctions(Extension &extension, Factory &factory) {
 	              {"VARCHAR", "ANY", "VARCHAR"});
 	RegisterAlter(extension, factory, "glue_set_table_location", SetTableLocationBind, {"VARCHAR", "VARCHAR"});
 	RegisterAlter(extension, factory, "glue_alter_table", AlterTableBind, {"VARCHAR", "ANY"});
+	RegisterRepair(extension, factory);
 }
 
 //===--------------------------------------------------------------------===//

@@ -54,6 +54,11 @@ std::vector<std::string> ParseQualifiedName(const std::string &name);
 std::string HivePartitionComponent(const std::string &key, const std::string &value);
 //! The `key=value` components of the directories of a path, unescaped
 std::map<std::string, std::string> ParseHivePartitions(const std::string &path);
+//! The (key, value) pairs of a directory below a table location, e.g.
+//! `dt=2016-05-14/country=IN`, decoded; false when a component is not of the
+//! form key=value
+bool ParseHivePartitionDirectory(const std::string &directory,
+                                 std::vector<std::pair<std::string, std::string>> &partition);
 
 std::vector<std::vector<Value>> FetchAll(QueryResult result);
 std::vector<std::vector<Value>> QueryInTransaction(Context &context, const std::string &sql);
@@ -215,10 +220,6 @@ public:
 	const GlueOptions &GetOptions() const {
 		return options;
 	}
-	//! Whether locations other than S3 are accepted: only for a Glue compatible server given with ENDPOINT
-	bool AllowsLocalLocations() const {
-		return !options.endpoint.empty();
-	}
 
 private:
 	void UpdateTable(Context &context, const std::string &database, const std::string &table,
@@ -256,6 +257,10 @@ struct HiveScanInfo {
 
 std::string HiveDefaultPartitionLocation(const std::string &root, const std::vector<std::string> &keys,
                                          const std::vector<std::string> &values);
+//! The files matching a glob pattern, through the file system of the context
+std::vector<std::string> GlobFiles(Context &context, const std::string &pattern);
+//! Whether a file or directory name is one Hive skips (_SUCCESS, .crc, ...)
+bool IsHiddenHiveName(const std::string &name);
 //! The reader-mode table function reading the files of a Hive table in a format
 TableFunction MakeHiveScanFunction(Factory &factory, const std::string &name, HiveFileFormat format);
 void BindHiveScan(TableFunction::BindInput &input, const HiveScanInfo &info);

@@ -27,13 +27,6 @@
       "env_value": "s3:"
     }
   ],
-  "skip_tests": [
-    {
-      "reason": "glue_repair_table is not implemented (as in local_glue.json)",
-      "paths": [
-        "test/sql/hive/ddl/alter_partition/glue_repair_table.test"
-      ]
-    }
-  ],
+  "skip_tests": [],
   "skip_error_messages": []
 }

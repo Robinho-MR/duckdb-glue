@@ -498,7 +498,32 @@ void PlanHiveWrite(ModifyPlanInput &input, const GlueTableInfo &table, HiveFileF
 	if (format == HiveFileFormat::AVRO) {
 		context.AutoloadExtension("avro");
 	}
+	if (format == HiveFileFormat::JSON) {
+		// one JSON object per line, written by the csv copy function as COPY ...
+		// (FORMAT json) does: json's COPY is a rewrite of the statement, which a
+		// write stage cannot run
+		copy_format = "csv";
+	}
 	input.WriteFiles(copy_format, RTrimSlash(table.location));
+	if (format == HiveFileFormat::AVRO) {
+		// the avro copy function names no file extension of its own
+		input.SetWriteOption("FILE_EXTENSION", Value::Create(factory, varchar_t("avro")));
+	}
+	if (format == HiveFileFormat::JSON) {
+		std::string fields;
+		for (auto &column : table.columns) {
+			fields += (fields.empty() ? "" : ", ") + SQLIdentifier(column.name) + " := " + SQLIdentifier(column.name);
+		}
+		input.AddWriteColumn("json", "to_json(struct_pack(" + fields + "))");
+		for (auto &key : partition_keys) {
+			input.AddWriteColumn(key, SQLIdentifier(key));
+		}
+		input.SetWriteOption("QUOTE", Value::Create(factory, varchar_t("")));
+		input.SetWriteOption("ESCAPE", Value::Create(factory, varchar_t("")));
+		input.SetWriteOption("DELIMITER", Value::Create(factory, varchar_t("\n")));
+		input.SetWriteOption("HEADER", Value::Create(factory, false));
+		input.SetWriteOption("FILE_EXTENSION", Value::Create(factory, varchar_t("json")));
+	}
 	if (partition_keys.empty()) {
 		input.SetWriteOption("PER_THREAD_OUTPUT", Value::Create(factory, true));
 	}

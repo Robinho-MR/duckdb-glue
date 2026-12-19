@@ -22,29 +22,35 @@ struct ScanFile {
 	std::vector<std::pair<std::string, std::optional<std::string>>> column_values;
 };
 
+//! The partitions to scan; the filters pushed into the scan narrow them down
+//! before their files are listed
 struct ScanData {
-	std::vector<ScanFile> files;
+	HiveScanInfo info;
 };
 
 struct ScanState {
+	std::vector<ScanFile> files;
 	idx_t next = 0;
 };
 
+std::vector<ScanFile> ListFiles(Context &context, const HiveScanInfo &info);
+
 void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
-	input.SetGlobalState<ScanState>();
+	ScanState state;
+	state.files = ListFiles(input.GetContext(), input.GetBindData<ScanData>().info);
+	input.SetGlobalState<ScanState>(std::move(state));
 }
 
 void ScanExec(TableFunction::ExecInput &input) {
-	auto &data = input.GetBindData<ScanData>();
 	auto &state = input.GetGlobalState<ScanState>();
 	auto &factory = input.GetContext().GetFactory();
 	auto chunk = input.GetOutputChunk();
 	auto files = chunk.GetVector(0);
-	auto count = std::min<idx_t>(data.files.size() - state.next, chunk.GetCapacity());
+	auto count = std::min<idx_t>(state.files.size() - state.next, chunk.GetCapacity());
 	files.SetSize(count);
 	auto varchar = factory.ParseType("VARCHAR");
 	for (idx_t row = 0; row < count; row++) {
-		auto &file = data.files[state.next++];
+		auto &file = state.files[state.next++];
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("filename", Value::Create(factory, varchar_t(file.path)));
 		if (file.column_values.empty()) {
@@ -63,25 +69,229 @@ void ScanExec(TableFunction::ExecInput &input) {
 	}
 }
 
-//! Hive skips files and directories whose name starts with '_' or '.' (_SUCCESS, .crc, ...)
-bool IsHidden(const std::string &name) {
-	return name.empty() || name[0] == '_' || name[0] == '.';
+//===--------------------------------------------------------------------===//
+// Partition pruning: a filter on the partition keys drops the partitions whose
+// values prove it false, so that their directories are never listed.
+//===--------------------------------------------------------------------===//
+enum class Truth : uint8_t { IS_FALSE, IS_TRUE, UNKNOWN };
+
+//! Compares a partition value with a constant in the type of the constant: <0,
+//! 0 or >0, nullopt when unknown
+std::optional<int> ComparePartitionValue(Factory &factory, const std::string &text, const Value &constant,
+                                         bool ordered) {
+	auto type = constant.GetLogicalType();
+	try {
+		auto value = Value::Create(factory, varchar_t(text)).Cast(factory, type);
+		switch (type.GetTypeId()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::UTINYINT:
+		case LogicalTypeId::USMALLINT:
+		case LogicalTypeId::UINTEGER: {
+			auto bigint = factory.ParseType("BIGINT");
+			auto left = value.Cast(factory, bigint).Get<int64_t>();
+			auto right = constant.Cast(factory, bigint).Get<int64_t>();
+			return left < right ? -1 : (left > right ? 1 : 0);
+		}
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::DECIMAL: {
+			auto dbl = factory.ParseType("DOUBLE");
+			auto left = value.Cast(factory, dbl).Get<double>();
+			auto right = constant.Cast(factory, dbl).Get<double>();
+			return left < right ? -1 : (left > right ? 1 : 0);
+		}
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIMESTAMP:
+			// the text of these orders as they do
+			return value.ToText().compare(constant.ToText());
+		default:
+			if (ordered) {
+				return std::nullopt;
+			}
+			return value.ToText() == constant.ToText() ? 0 : 1;
+		}
+	} catch (std::exception &) {
+		// a value that does not cast decides nothing: the reader reports it
+		return std::nullopt;
+	}
+}
+
+Truth Not(Truth truth) {
+	return truth == Truth::UNKNOWN ? truth : (truth == Truth::IS_TRUE ? Truth::IS_FALSE : Truth::IS_TRUE);
+}
+
+//! The partition key a filter operand reads, or -1
+int64_t PartitionKeyOf(TableFunction::FilterPushdownInput &input, const ScanData &data, const Expression &operand) {
+	if (operand.GetType() != ExpressionType::BOUND_COLUMN_REF) {
+		return -1;
+	}
+	auto column = input.GetColumnIndex(operand.GetColumnIndex());
+	if (column >= data.info.names.size()) {
+		return -1;
+	}
+	for (idx_t k = 0; k < data.info.partition_keys.size(); k++) {
+		if (CIEquals(data.info.partition_keys[k], data.info.names[column])) {
+			return static_cast<int64_t>(k);
+		}
+	}
+	return -1;
+}
+
+Truth EvaluateComparison(ExpressionType type, int compared) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return compared == 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return compared != 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	case ExpressionType::COMPARE_LESSTHAN:
+		return compared < 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return compared > 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return compared <= 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return compared >= 0 ? Truth::IS_TRUE : Truth::IS_FALSE;
+	default:
+		return Truth::UNKNOWN;
+	}
+}
+
+ExpressionType Flip(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_LESSTHAN:
+		return ExpressionType::COMPARE_GREATERTHAN;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return ExpressionType::COMPARE_LESSTHAN;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+	default:
+		return type;
+	}
+}
+
+//! Whether a filter holds for a partition. A NULL result counts as false: the
+//! filter drops the row either way
+Truth EvaluateFilter(TableFunction::FilterPushdownInput &input, const ScanData &data,
+                     const GluePartitionInfo &partition, const Expression &filter) {
+	auto &factory = input.GetContext().GetFactory();
+	auto type = filter.GetType();
+	switch (type) {
+	case ExpressionType::CONJUNCTION_AND:
+	case ExpressionType::CONJUNCTION_OR: {
+		bool is_and = type == ExpressionType::CONJUNCTION_AND;
+		auto result = is_and ? Truth::IS_TRUE : Truth::IS_FALSE;
+		for (idx_t i = 0; i < filter.GetChildCount(); i++) {
+			auto child = EvaluateFilter(input, data, partition, filter.GetChild(i));
+			if (child == (is_and ? Truth::IS_FALSE : Truth::IS_TRUE)) {
+				return child;
+			}
+			if (child == Truth::UNKNOWN) {
+				result = Truth::UNKNOWN;
+			}
+		}
+		return result;
+	}
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL: {
+		auto key = PartitionKeyOf(input, data, filter.GetChild(0));
+		if (key < 0) {
+			return Truth::UNKNOWN;
+		}
+		bool is_null = partition.values[key] == HIVE_DEFAULT_PARTITION;
+		return is_null == (type == ExpressionType::OPERATOR_IS_NULL) ? Truth::IS_TRUE : Truth::IS_FALSE;
+	}
+	case ExpressionType::COMPARE_IN:
+	case ExpressionType::COMPARE_NOT_IN: {
+		auto key = PartitionKeyOf(input, data, filter.GetChild(0));
+		if (key < 0) {
+			return Truth::UNKNOWN;
+		}
+		if (partition.values[key] == HIVE_DEFAULT_PARTITION) {
+			return Truth::IS_FALSE;
+		}
+		auto result = Truth::IS_FALSE;
+		for (idx_t i = 1; i < filter.GetChildCount(); i++) {
+			auto candidate = filter.GetChild(i);
+			if (candidate.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return Truth::UNKNOWN;
+			}
+			auto constant = candidate.GetConstantValue();
+			if (constant.IsNull()) {
+				result = Truth::UNKNOWN;
+				continue;
+			}
+			auto compared = ComparePartitionValue(factory, partition.values[key], constant, false);
+			if (!compared) {
+				result = Truth::UNKNOWN;
+			} else if (*compared == 0) {
+				result = Truth::IS_TRUE;
+				break;
+			}
+		}
+		return type == ExpressionType::COMPARE_IN ? result : Not(result);
+	}
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO: {
+		auto left = filter.GetChild(0);
+		auto right = filter.GetChild(1);
+		if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+			std::swap(left, right);
+			type = Flip(type);
+		}
+		auto key = PartitionKeyOf(input, data, left);
+		if (key < 0 || right.GetType() != ExpressionType::VALUE_CONSTANT) {
+			return Truth::UNKNOWN;
+		}
+		auto constant = right.GetConstantValue();
+		if (partition.values[key] == HIVE_DEFAULT_PARTITION || constant.IsNull()) {
+			return Truth::IS_FALSE;
+		}
+		bool ordered = type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOTEQUAL;
+		auto compared = ComparePartitionValue(factory, partition.values[key], constant, ordered);
+		return compared ? EvaluateComparison(type, *compared) : Truth::UNKNOWN;
+	}
+	default:
+		return Truth::UNKNOWN;
+	}
+}
+
+void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	if (data.info.partition_keys.empty()) {
+		return;
+	}
+	std::vector<GluePartitionInfo> kept;
+	for (auto &partition : data.info.partitions) {
+		bool keep = partition.values.size() == data.info.partition_keys.size();
+		if (!keep) {
+			kept.push_back(std::move(partition));
+			continue;
+		}
+		for (idx_t i = 0; i < input.GetFilterCount() && keep; i++) {
+			keep = EvaluateFilter(input, data, partition, input.GetFilter(i)) != Truth::IS_FALSE;
+		}
+		if (keep) {
+			kept.push_back(std::move(partition));
+		}
+	}
+	// the reader still applies every filter to the rows of the partitions that
+	// are kept
+	data.info.partitions = std::move(kept);
 }
 
 std::string FileName(const std::string &path) {
 	auto slash = path.find_last_of('/');
 	return slash == std::string::npos ? path : path.substr(slash + 1);
-}
-
-//! The data files directly below a location
-//! The files of a glob pattern, through glob(): it lists remote file systems
-//! with the secrets of the context, which the file system of the C++ API does not reach for every scheme
-std::vector<std::string> Glob(Context &context, const std::string &pattern) {
-	std::vector<std::string> result;
-	for (auto &row : QueryInTransaction(context, "SELECT file FROM glob(" + SQLString(pattern) + ")")) {
-		result.push_back(row[0].ToText());
-	}
-	return result;
 }
 
 std::vector<std::string> ListDataFiles(Context &context, const std::string &location) {
@@ -90,8 +300,8 @@ std::vector<std::string> ListDataFiles(Context &context, const std::string &loca
 	if (directory.empty()) {
 		return result;
 	}
-	for (auto &file : Glob(context, directory + "/*")) {
-		if (!IsHidden(FileName(file))) {
+	for (auto &file : GlobFiles(context, directory + "/*")) {
+		if (!IsHiddenHiveName(FileName(file))) {
 			result.push_back(file);
 		}
 	}
@@ -154,13 +364,13 @@ std::vector<ScanFile> ListFiles(Context &context, const HiveScanInfo &info) {
 			by_location.emplace(RTrimSlash(info.partitions[index].location), index);
 		}
 		auto prefix = root + "/";
-		for (auto &file : Glob(context, root + "/**")) {
+		for (auto &file : GlobFiles(context, root + "/**")) {
 			if (!StartsWith(file, prefix)) {
 				continue;
 			}
 			bool hidden = false;
 			for (auto &component : Split(file.substr(prefix.size()), '/')) {
-				hidden = hidden || IsHidden(component);
+				hidden = hidden || IsHiddenHiveName(component);
 			}
 			if (hidden) {
 				continue;
@@ -197,37 +407,36 @@ void BindHiveScanInternal(INPUT &input, const HiveScanInfo &info) {
 	auto &factory = context.GetFactory();
 	auto varchar = factory.ParseType("VARCHAR");
 	ScanData data;
-	data.files = ListFiles(context, info);
-	input.SetCardinality(data.files.size() * 1000, false);
+	data.info = info;
+	// the files are listed when the scan starts, after the filters narrowed down
+	// the partitions
+	input.SetCardinality(std::max<idx_t>(info.partitions.size(), 1) * 1000, false);
 	// The columns are read through the `schema` option, keyed by the name of the
 	// column in the file. Parquet, Avro and JSON files name their columns; Hive
-	// CSV files carry no header, so their columns are column0, column1, ... by
+	// CSV files carry no header, so the `names` option names their columns by
 	// position. The partition keys are not in the files: they are column values.
 	auto is_csv = info.file_format == HiveFileFormat::CSV;
-	idx_t position = 0;
-	idx_t data_columns =
-	    info.names.size() > info.partition_keys.size() ? info.names.size() - info.partition_keys.size() : 1;
-	// as DuckDB names the columns of a CSV file without header: zero-padded to the widest number
-	auto csv_column_name = [&](idx_t index) {
-		auto width = std::to_string(data_columns - 1).size();
-		auto number = std::to_string(index);
-		return "column" + std::string(width > number.size() ? width - number.size() : 0, '0') + number;
-	};
+	std::vector<Value> csv_names;
 	std::vector<std::pair<Value, Value>> schema;
 	for (idx_t i = 0; i < info.names.size(); i++) {
 		bool is_partition_key = false;
 		for (auto &key : info.partition_keys) {
 			is_partition_key = is_partition_key || CIEquals(key, info.names[i]);
 		}
+		if (is_csv && !is_partition_key) {
+			csv_names.push_back(Value::Create(factory, varchar_t(info.names[i])));
+		}
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("name", Value::Create(factory, varchar_t(info.names[i])));
 		fields.emplace_back("type", Value::Create(factory, varchar_t(info.types[i])));
 		fields.emplace_back("default_value", Value::CreateNull(factory, varchar));
-		auto key = is_csv && !is_partition_key ? csv_column_name(position++) : info.names[i];
-		schema.emplace_back(Value::Create(factory, varchar_t(key)), Value::CreateStruct(factory, fields));
+		schema.emplace_back(Value::Create(factory, varchar_t(info.names[i])), Value::CreateStruct(factory, fields));
 	}
 	input.SetReaderOption("schema", Value::CreateMap(factory, schema));
 	if (is_csv) {
+		if (!csv_names.empty()) {
+			input.SetReaderOption("names", Value::CreateList(factory, csv_names));
+		}
 		input.SetReaderOption("header", Value::Create(factory, info.header));
 		input.SetReaderOption("delim", Value::Create(factory, varchar_t(info.delimiter)));
 		input.SetReaderOption("quote", Value::Create(factory, varchar_t(info.quote)));
@@ -237,18 +446,28 @@ void BindHiveScanInternal(INPUT &input, const HiveScanInfo &info) {
 		// a quoted empty field is an empty string, not NULL, as Hive reads it
 		input.SetReaderOption("allow_quoted_nulls", Value::Create(factory, false));
 		input.SetReaderOption("null_padding", Value::Create(factory, true));
+		// a row with fewer fields is padded, and a quoted field can span lines: the
+		// parallel scanner of one file supports only one of the two
+		input.SetReaderOption("parallel", Value::Create(factory, false));
 	} else if (info.file_format == HiveFileFormat::JSON) {
 		input.SetReaderOption("format", Value::Create(factory, varchar_t("newline_delimited")));
 	}
 	// the partition values come from the partitions, not from the paths
 	input.SetReaderOption("hive_partitioning", Value::Create(factory, false));
-	if (data.files.empty()) {
-		input.SetReaderOption("allow_empty", Value::Create(factory, true));
-	}
+	// without files the columns still come from the schema: allow_empty is not needed, and would list the files
+	// to find out whether there are any before the filters narrow them down
 	input.template SetBindData<ScanData>(std::move(data));
 }
 
 } // namespace
+
+bool IsHiddenHiveName(const std::string &name) {
+	return name.empty() || name[0] == '_' || name[0] == '.';
+}
+
+std::vector<std::string> GlobFiles(Context &context, const std::string &pattern) {
+	return context.GetFileSystem().Glob(pattern);
+}
 
 TableFunction MakeHiveScanFunction(Factory &factory, const std::string &name, HiveFileFormat format) {
 	static constexpr const char *READERS[] = {"read_parquet", "read_csv", "read_json", "read_avro"};
@@ -257,6 +476,7 @@ TableFunction MakeHiveScanFunction(Factory &factory, const std::string &name, Hi
 	function.SetFileReader(READERS[static_cast<uint8_t>(format)], factory.ParseType(SCAN_FILE_TYPE));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
+	function.SetFilterPushdownCallback(ScanFilterPushdown);
 	return function;
 }
 
@@ -403,8 +623,9 @@ void ParsePartitions(HiveScanInfo &info, const Value &partitions) {
 	}
 }
 
-void InternalHiveScanBind(TableFunction::BindInput &input) {
+void InternalHiveScanBind(TableFunction::BindInput &input, HiveFileFormat file_format) {
 	HiveScanInfo info;
+	info.file_format = file_format;
 	auto root = input.GetConstantArgument(0);
 	info.root_location = root.IsNull() ? std::string() : RTrimSlash(root.ToText());
 	info.description = info.root_location;
@@ -460,6 +681,24 @@ void InternalHiveScanBind(TableFunction::BindInput &input) {
 	BindHiveScan(input, info);
 }
 
+template <HiveFileFormat FORMAT>
+void InternalHiveScanBind(TableFunction::BindInput &input) {
+	InternalHiveScanBind(input, FORMAT);
+}
+
+TableFunction::BindCallback InternalHiveScanBindCallback(HiveFileFormat format) {
+	switch (format) {
+	case HiveFileFormat::CSV:
+		return InternalHiveScanBind<HiveFileFormat::CSV>;
+	case HiveFileFormat::JSON:
+		return InternalHiveScanBind<HiveFileFormat::JSON>;
+	case HiveFileFormat::AVRO:
+		return InternalHiveScanBind<HiveFileFormat::AVRO>;
+	default:
+		return InternalHiveScanBind<HiveFileFormat::PARQUET>;
+	}
+}
+
 } // namespace
 
 void RegisterHiveScan(Extension &extension, Factory &factory) {
@@ -472,10 +711,18 @@ void RegisterHiveScan(Extension &extension, Factory &factory) {
 	extension.Register(hive_scan);
 
 	for (auto format : {HiveFileFormat::PARQUET, HiveFileFormat::CSV, HiveFileFormat::JSON, HiveFileFormat::AVRO}) {
-		auto scan = MakeHiveScanFunction(factory, "__hive_scan_" + HiveFileFormatToString(format), format);
-		scan.WithSignature([&](FunctionSignature &signature) { AddHiveScanSignature(signature, factory); });
-		scan.SetBindCallback(InternalHiveScanBind);
-		extension.Register(scan);
+		try {
+			auto scan = MakeHiveScanFunction(factory, "__hive_scan_" + HiveFileFormatToString(format), format);
+			scan.WithSignature([&](FunctionSignature &signature) { AddHiveScanSignature(signature, factory); });
+			scan.SetBindCallback(InternalHiveScanBindCallback(format));
+			extension.Register(scan);
+		} catch (std::exception &) {
+			// read_avro is missing without the avro extension: hive_scan then cannot
+			// read Avro files
+			if (format != HiveFileFormat::AVRO) {
+				throw;
+			}
+		}
 	}
 }
 

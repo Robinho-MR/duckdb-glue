@@ -39,10 +39,11 @@ void RegisterOptions(Extension &extension, Factory &factory) {
 using namespace duckdb::cxx;
 
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
-	// Hive tables are read with read_parquet, read_csv and read_json. Statically
-	// linked extensions may load after this one, so ATTACH and hive_scan load
-	// them again and fail there; read_avro is loaded when an Avro table is read
-	for (auto name : {"parquet", "json"}) {
+	// Hive tables are read with read_parquet, read_csv, read_json and read_avro.
+	// Statically linked extensions may load after this one, so ATTACH and
+	// hive_scan load them again and fail there; without avro, Avro tables cannot
+	// be read
+	for (auto name : {"parquet", "json", "avro"}) {
 		try {
 			context.AutoloadExtension(name);
 		} catch (std::exception &) {
